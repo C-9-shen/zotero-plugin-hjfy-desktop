@@ -58,11 +58,20 @@ export async function windowsTexDirectories(): Promise<string[]> {
 }
 
 /** Prepend the selected distribution so latexmk also finds its own children. */
-export function texEnvironment(compiler: TexCompiler): Record<string, string> {
+export function texEnvironment(
+  compiler: TexCompiler,
+  workdir?: string,
+): Record<string, string> {
   if (compiler.kind === "portable") return {};
   const environment: Record<string, string> = {
     PATH: `${PathUtils.parent(compiler.command)}${Zotero.isWin ? ";" : ":"}${Services.env.get("PATH")}`,
   };
+  if (workdir) {
+    // xdvipdfmx looks up metric basenames even when XeTeX used a relative
+    // subdirectory. Search bundled metrics recursively, then the distribution.
+    const separator = Zotero.isWin ? ";" : ":";
+    environment.TFMFONTS = `${workdir.replace(/\\/g, "/")}//${separator}${Services.env.get("TFMFONTS") || ""}${separator}`;
+  }
   if (compiler.root) {
     environment.PATH = `${PathUtils.join(compiler.root, "tlpkg", "tlperl", "bin")};${environment.PATH}`;
     environment.PERL5LIB = PathUtils.join(
@@ -135,16 +144,18 @@ export function texArguments(
   main: string,
   output: string,
   preflight = false,
+  tolerant = false,
 ): string[] {
   return compiler.kind !== "portable"
     ? [
         "-norc",
         "-g",
+        ...(tolerant ? ["-f"] : []),
         ...(compiler.bundledBibliography ? ["-bibtex-"] : []),
         preflight ? "-xdv" : "-pdfxe",
         "-no-shell-escape",
         "-interaction=nonstopmode",
-        "-halt-on-error",
+        ...(tolerant ? [] : ["-halt-on-error"]),
         "-file-line-error",
         `-outdir=${output}`,
         main,

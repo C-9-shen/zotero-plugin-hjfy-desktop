@@ -4,6 +4,7 @@ import { readSourceArchive } from "../utils/sourceArchive";
 import { TaskQueue } from "../utils/taskQueue";
 import { prepareChineseCompilation } from "./latex/chineseCompilation";
 import { maskLatexExamples } from "./latex/source";
+import { prepareTectonicSource } from "./latex/tectonicSource";
 
 const PACKAGE_NAME = "A65FC766.2255F2ECFA78";
 const PACKAGE_FAMILY = `${PACKAGE_NAME}_swakhz099rbkj`;
@@ -21,7 +22,7 @@ export function prepareDesktopSource(source: string): string {
       "\\DeclareRobustCommand" +
       source.slice(match.index + match[0].length);
   }
-  return prepareChineseCompilation(source);
+  return prepareChineseCompilation(prepareTectonicSource(source).source);
 }
 
 export function findDesktopInstallation(): string {
@@ -221,7 +222,7 @@ export async function prepareDesktopTask(
     // The external engine adds Chinese support and compiles internally, so its
     // input project must already carry the shared XeTeX compatibility setup.
     let text: string | undefined;
-    if (/\.tex$/i.test(entry.path)) {
+    if (/\.(?:tex|cls|sty)$/i.test(entry.path)) {
       try {
         text = new TextDecoder("utf-8", { fatal: true }).decode(entry.data);
       } catch {

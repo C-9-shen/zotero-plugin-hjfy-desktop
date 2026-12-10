@@ -298,6 +298,10 @@ test("Windows discovery finds full standard installations outside Zotero's inher
   assert.equal(env.FONTCONFIG_FILE, "fonts.conf");
   assert.ok(env.XE_FONTCONFIG_PATH.endsWith("texmf-var\\fonts\\conf"));
   assert.ok(env.XE_FC_CACHEDIR.endsWith("texmf-var\\fonts\\cache"));
+  assert.equal(
+    texEnvironment(compiler, "C:\\paper\\source").TFMFONTS,
+    "C:/paper/source//;;",
+  );
   assert.deepEqual(texEnvironment({ kind: "portable" }), {});
   for (const option of ["-norc", "-g", "-no-shell-escape", "-xdv"])
     assert.ok(

@@ -1,6 +1,7 @@
 import {
   addChineseSupport,
   applyLatexUnits,
+  discoverTextMacros,
   findMainFile,
   normalizeLatexMarkers,
   type LatexUnit,
@@ -12,6 +13,7 @@ import { ModelRequestError } from "./request";
 
 export interface LatexProvider {
   translate(text: string, feedback?: string): Promise<string>;
+  translateParagraph?(text: string, feedback?: string): Promise<string>;
   cacheKey: string;
   diagnostic?(record: BatchDiagnostic): Promise<void>;
 }
@@ -58,6 +60,8 @@ function batchRequest(tasks: PendingUnit[]) {
   });
 }
 
+class BatchFormatError extends Error {}
+
 function batchResponse(response: string, tasks: PendingUnit[]) {
   // Accept an exact JSON fence, but never guess where partial JSON starts/ends.
   const text = response.trim();
@@ -66,7 +70,7 @@ function batchResponse(response: string, tasks: PendingUnit[]) {
   try {
     result = JSON.parse(fenced ? fenced[1] : text);
   } catch {
-    throw new Error("模型未返回有效的批量 JSON。");
+    throw new BatchFormatError("模型未返回有效的批量 JSON。");
   }
   if (!result || !Array.isArray(result.segments))
     throw new Error("模型批量 JSON 缺少 segments 数组。");
@@ -127,12 +131,17 @@ export async function translateLatexProject(
   configuredMain = "",
 ) {
   const main = findMainFile(files, configuredMain);
+  const textMacros = discoverTextMacros(files.values());
   const plans = new Map<string, ReturnType<typeof planLatex>>();
   const visited = new Map<string, boolean>();
   const visit = (name: string, body: boolean) => {
     if (visited.get(name) === true || visited.get(name) === body) return;
     visited.set(name, body);
-    const plan = planLatex(files.get(name)!, name === main ? false : body);
+    const plan = planLatex(
+      files.get(name)!,
+      name === main ? false : body,
+      textMacros,
+    );
     plans.set(name, plan);
     for (const input of plan.inputs)
       visit(resolveTexInput(name, input.path, files, main), input.body);
@@ -211,6 +220,7 @@ export async function translateLatexProject(
   );
   let next = 0;
   let failure: unknown;
+  let useParagraphTranslation = false;
   const worker = async () => {
     while (next < batches.length && !failure) {
       const batchIndex = next++;
@@ -223,26 +233,37 @@ export async function translateLatexProject(
           remaining: PendingUnit[],
           allowSplit: boolean,
           feedback = "",
+          paragraph = false,
         ): Promise<void> => {
+          if (!paragraph && useParagraphTranslation) {
+            for (const task of remaining) await run([task], false, "", true);
+            return;
+          }
           for (let attempt = 0; attempt < 2; attempt++) {
             checkCancelled();
             // Stop new subrequests if the other worker has already failed.
             if (failure) throw failure;
             update(
-              `批量翻译 ${batchIndex + 1}/${batches.length}（${remaining.length} 段）：${first.file} 第 ${remaining[0].index + 1}–${remaining.at(-1)!.index + 1} 段${attempt ? "，重试未通过段落" : ""}`,
+              `${paragraph ? "单段兼容翻译" : "批量翻译"} ${batchIndex + 1}/${batches.length}（${remaining.length} 段）：${first.file} 第 ${remaining[0].index + 1}–${remaining.at(-1)!.index + 1} 段${attempt ? "，重试未通过段落" : ""}`,
             );
-            const request = batchRequest(remaining);
+            const request = paragraph
+              ? remaining[0].unit.text
+              : batchRequest(remaining);
             sequence++;
             let response: string | undefined;
             const issues: SegmentIssue[] = [];
             let envelopeError: string | undefined;
             try {
               requests++;
-              response = await provider.translate(request, feedback);
+              response = paragraph
+                ? await provider.translateParagraph!(request, feedback)
+                : await provider.translate(request, feedback);
               checkCancelled();
               let values;
               try {
-                values = batchResponse(response, remaining);
+                values = paragraph
+                  ? new Map([[remaining[0].index + 1, response]])
+                  : batchResponse(response, remaining);
               } catch (error) {
                 envelopeError =
                   error instanceof Error ? error.message : String(error);
@@ -314,7 +335,7 @@ export async function translateLatexProject(
                 checkCancelled();
               }
               const feedbackFor = (tasks: PendingUnit[]) =>
-                `The previous response failed validation. Return valid JSON with only the requested segment IDs and nonempty text, no added TeX or explanations. Include every required token at least once and no unknown tokens. Tokens are restored by identity, not occurrence order. Preserve formatting and brace scopes when moving prose. Requirements: ${JSON.stringify(
+                `The previous response failed validation. ${paragraph ? "Return only the translated paragraph, without JSON, markdown or explanations." : "Return valid JSON with only the requested segment IDs and nonempty text, no added TeX or explanations."} Include every required token at least once and no unknown tokens. Tokens are restored by identity, not occurrence order. Preserve formatting and brace scopes when moving prose. Requirements: ${JSON.stringify(
                   tasks.map((task) => ({
                     id: task.index + 1,
                     error:
@@ -327,6 +348,16 @@ export async function translateLatexProject(
                 )}`;
               feedback = feedbackFor(remaining);
               if (attempt === 1) {
+                if (
+                  !paragraph &&
+                  error instanceof BatchFormatError &&
+                  provider.translateParagraph
+                ) {
+                  update(`${range} 未返回批量 JSON，改为逐段兼容翻译。`);
+                  useParagraphTranslation = true;
+                  await run(remaining, false);
+                  return;
+                }
                 if (!allowSplit || remaining.length < 2) throw error;
                 const middle = Math.ceil(remaining.length / 2);
                 update(

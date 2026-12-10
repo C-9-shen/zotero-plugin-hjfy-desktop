@@ -5,10 +5,11 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import process from "node:process";
 import { setImmediate } from "node:timers/promises";
+import { pdfFixture } from "./pdfFixture.mjs";
 
 const bundle = await build({
   stdin: {
-    contents: `export * from './src/modules/latex/source'; export * from './src/modules/latex/pipeline'; export * from './src/modules/latex/api'; export * from './src/modules/latex/request'; export * from './src/modules/latex/tectonicSource'; export * from './src/modules/latex/chineseCompilation'; export * from './src/modules/latex/texCompiler';`,
+    contents: `export * from './src/modules/latex/source'; export * from './src/modules/latex/pipeline'; export * from './src/modules/latex/api'; export * from './src/modules/latex/request'; export * from './src/modules/latex/tectonicSource'; export * from './src/modules/latex/chineseCompilation'; export * from './src/modules/latex/texCompiler'; export * from './src/utils/pdfValidation';`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -18,6 +19,7 @@ const bundle = await build({
 });
 const {
   planLatex,
+  discoverTextMacros,
   applyLatexUnits,
   restoreLatex,
   normalizeLatexMarkers,
@@ -37,6 +39,7 @@ const {
   findLocalTex,
   texArguments,
   texFailure,
+  assertCompletePdf,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
 );
@@ -63,6 +66,128 @@ const translate = (text) => {
   return translateProse(text);
 };
 const hash = async (text) => createHash("sha256").update(text).digest("hex");
+
+test("PDF validation rejects header-only and interrupted converter output", () => {
+  const pdf = pdfFixture();
+  assert.doesNotThrow(() => assertCompletePdf(Buffer.from(pdf)));
+  for (const broken of [
+    "%PDF-1.5\n1 0 obj\nstream\ninterrupted font embedding",
+    pdf.slice(0, -10),
+    pdf.replace(/startxref\n\d+/, "startxref\n9999999"),
+    pdf.replace(/startxref\n\d+/, "startxref\n10"),
+    "<html>error</html>",
+  ])
+    assert.throws(() => assertCompletePdf(Buffer.from(broken)), /不完整|损坏/);
+});
+
+test("revision formatting macros expose prose across files and preserve other caches", async () => {
+  const main = String.raw`\documentclass{article}
+\newcommand{\change}[1]{\textcolor{black}{#1}}
+\newcommand{\minorrev}[1]{{\color{darkgray} #1}}
+\newcommand{\rev}[1]{{#1}}
+\begin{document}
+\input{intro}
+\end{document}`;
+  const intro = String.raw`\IEEEPARstart{R}{ecent} advances improve robot learning.
+
+Ordinary prose remains cached.
+
+We show that data is \minorrev{non-essential} and study \change{action rate} with $x$ and \cite{first}.
+
+\change{\textbf{Scene diversity matters.} We evaluate \minorrev{high-quality} data.}
+
+\rev{These results generalize.}`;
+  const macros = discoverTextMacros([main]);
+  assert.deepEqual([...macros], ["change", "minorrev", "rev"]);
+  const { units } = planLatex(intro, true, macros);
+  assert.equal(units.length, 5);
+  assert.ok(!units[0].protected.some((text) => /Recent|ecent/.test(text)));
+  assert.match(units[2].text, /non-essential|action rate/);
+  assert.match(units[3].text, /Scene diversity matters/);
+  const unchanged = planLatex(intro, true).units[1];
+  assert.deepEqual(units[1], unchanged);
+  const cacheKey = "revision-macros";
+  const key = await hash(
+    JSON.stringify([
+      "hjfy-lite-v1",
+      cacheKey,
+      unchanged.text,
+      unchanged.protected,
+    ]),
+  );
+  let requested = 0;
+  const result = await translateLatexProject(
+    new Map([
+      ["main.tex", main],
+      ["intro.tex", intro],
+    ]),
+    {
+      cacheKey,
+      translate: async (text) => {
+        requested += JSON.parse(text).segments.length;
+        return translate(text);
+      },
+    },
+    {
+      read: async (candidate) =>
+        candidate === key ? translateProse(unchanged.text) : undefined,
+      write: async () => {},
+    },
+    hash,
+    () => {},
+    () => {},
+  );
+  assert.equal(result.cacheHits, 1);
+  assert.equal(requested, 4);
+  const output = result.files.get("intro.tex");
+  assert.doesNotMatch(
+    output,
+    /ecent|non-essential|action rate|Scene diversity|high-quality|These results/,
+  );
+  for (const syntax of [
+    "\\change{",
+    "\\minorrev{",
+    "\\rev{",
+    "$x$",
+    "\\cite{first}",
+  ])
+    assert.ok(output.includes(syntax));
+  assert.equal(
+    applyLatexUnits(
+      intro,
+      units,
+      units.map((unit) => unit.text),
+    ),
+    intro,
+  );
+});
+
+test("text formatting discovery excludes examples, code, paths and argument manipulation", () => {
+  const source = String.raw`\newcommand{\safe}[1]{\textit{#1}}
+\newcommand{\pathmacro}[1]{\input{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\duplicate}[1]{#1 #1}
+\newcommand{\prefix}[1]{Note: #1}
+\newcommand{\optional}[1][default]{\textbf{#1}}
+% \newcommand{\commented}[1]{{#1}}
+\begin{verbatim}
+\newcommand{\example}[1]{{#1}}
+\end{verbatim}
+\newcommand{\change}[1]{\write18{#1}}`;
+  assert.deepEqual([...discoverTextMacros([source])], ["safe"]);
+  const input = String.raw`Text \textcolor[rgb]{0,0,0}{colored prose \textbf{inside}} and \color{red}{visible prose}.`;
+  const { units } = planLatex(input, true);
+  assert.equal(units.length, 1);
+  assert.match(units[0].text, /colored prose|visible prose/);
+  const output = applyLatexUnits(
+    input,
+    units,
+    units.map((unit) => translateProse(unit.text)),
+  );
+  assert.doesNotMatch(output, /colored prose|visible prose/);
+  assert.ok(output.includes(String.raw`\textcolor[rgb]{0,0,0}{`));
+  assert.ok(output.includes(String.raw`\color{red}`));
+});
 
 test("LaTeX scanner preserves formulas, syntax, tables, authors, comments and macro definitions", () => {
   const source = String.raw`% \documentclass{fake}
@@ -251,6 +376,76 @@ test("XeTeX preparation skips pdfTeX glyph mapping and ligature commands", () =>
   );
 });
 
+test("XeTeX preparation adapts template PDF settings while preserving XeTeX page dimensions", () => {
+  const source = String.raw`\NeedsTeXFormat{LaTeX2e}
+\ProvidesClass{style}
+\LoadClass{article}
+\pdfminorversion=7 % preserve comment
+  \global\pdfcompresslevel 9\relax
+\pdfobjcompresslevel = 2
+\setlength{\pdfpagewidth}{210mm}
+\setlength{\pdfpageheight}{297mm} % A4 canvas
+\ifdefined\pdfminorversion
+\fi
+\pdfminorversion=\version
+\newcommand{\example}{\pdfminorversion=7}
+% \pdfminorversion=7
+\verb|\setlength{\pdfpagewidth}{1mm}|
+\begin{verbatim}
+\pdfminorversion=7
+\setlength{\pdfpageheight}{1mm}
+\end{verbatim}`;
+  for (const input of [source, source.replaceAll("\n", "\r\n")]) {
+    const prepared = prepareTectonicSource(input);
+    assert.deepEqual(prepared.lines, [4, 5, 6]);
+    assert.equal(prepared.source.length, input.length);
+    const before = input.split("\n"),
+      after = prepared.source.split("\n");
+    assert.equal(after.length, before.length);
+    for (let line = 0; line < before.length; line++)
+      if (!prepared.lines.includes(line + 1))
+        assert.equal(after[line], before[line]);
+    assert.ok(after[3].endsWith(before[3].slice(before[3].indexOf("%"))));
+    assert.deepEqual(prepareTectonicSource(prepared.source), {
+      source: prepared.source,
+      lines: [],
+    });
+  }
+});
+
+test("XeTeX preparation lets a paper override hyperref's textin command", () => {
+  const source = String.raw`\documentclass{article}
+\usepackage{hyperref}
+\begin{document}
+\newcommand{\textin}[1]{\fbox{#1}}
+\textin{Task instruction}
+% \newcommand{\textin}[1]{comment}
+\verb|\newcommand{\textin}[1]{example}|
+\begin{verbatim}
+\newcommand{\textin}[1]{example}
+\end{verbatim}
+\end{document}`;
+  const prepared = prepareTectonicSource(source);
+  assert.deepEqual(prepared.lines, [4]);
+  assert.ok(
+    prepared.source.includes(
+      String.raw`\let\textin\relax\newcommand{\textin}[1]{\fbox{#1}}`,
+    ),
+  );
+  assert.ok(
+    prepared.source.includes(String.raw`% \newcommand{\textin}[1]{comment}`),
+  );
+  assert.ok(
+    prepared.source.includes(
+      String.raw`\verb|\newcommand{\textin}[1]{example}|`,
+    ),
+  );
+  assert.deepEqual(prepareTectonicSource(prepared.source), {
+    source: prepared.source,
+    lines: [],
+  });
+});
+
 test("bundled bibliography survives compilation preparation without changing citation commands or examples", () => {
   const source = String.raw`\documentclass{article}
 \begin{document}
@@ -290,7 +485,7 @@ references}
   });
 });
 
-test("unresolved citation and reference warnings prevent importing an incomplete translation", () => {
+test("unresolved citation and reference warnings are detected for compilation logs", () => {
   for (const warning of [
     "Package natbib Warning: Citation `author2026' on page 1 undefined on input line 4.",
     "LaTeX Warning: Reference `eq:one' on page 2 undefined on input line 4.",
@@ -396,7 +591,7 @@ A footnote\footnote[2]{Detailed \textit{footnote prose}.} ends here.`,
   for (const original of [
     String.raw`\author{Alice Smith}`,
     String.raw`\newcommand{\custom}[1]{#1}`,
-    String.raw`\custom{Custom prose here}`,
+    String.raw`\custom{`,
     String.raw`\begin{tabular}{ll}Column name & Column value \\ Entry & Test\end{tabular}`,
     String.raw`\footnote[2]{`,
     String.raw`\textbf{`,
@@ -407,6 +602,7 @@ A footnote\footnote[2]{Detailed \textit{footnote prose}.} ends here.`,
   ])
     assert.ok(output.includes(original), original);
   assert.ok(!output.includes("important"));
+  assert.ok(!output.includes("Custom prose here"));
   assert.ok(!output.includes("footnote prose"));
   assert.ok(!output.includes("First list item"));
 
@@ -635,6 +831,66 @@ test("control words outside units remain separate from trimmed model and cached 
   );
 });
 
+test("restoring line-ending control spaces keeps punctuation separate and reuses cached translations", async () => {
+  const cached = "我们提出了[[HJFY_0]][[HJFY_1]]（[[HJFY_2]]）。";
+  for (const newline of ["\n", "\r\n"]) {
+    const body =
+      "We propose \\policyfull\\" + newline + "(\\policyname) for control.";
+    const unit = planLatex(body, true).units[0];
+    assert.deepEqual(unit.protected, ["\\policyfull", "\\", "\\policyname"]);
+    assert.equal(
+      restoreLatex(unit, cached),
+      "我们提出了\\policyfull\\ （\\policyname）。",
+    );
+    assert.equal(restoreLatex(unit, unit.text), body);
+    for (const tail of ["（", "(", "结果", "Name"]) {
+      assert.equal(
+        restoreLatex({ ...unit, protected: ["\\"] }, `结果[[HJFY_0]]${tail}`),
+        `结果\\ ${tail}`,
+      );
+    }
+    assert.equal(
+      restoreLatex({ ...unit, protected: ["\\\\"] }, "结果[[HJFY_0]]（"),
+      "结果\\\\（",
+    );
+    const source =
+      "\\documentclass{article}\n\\begin{document}\n" +
+      body +
+      "\n\\end{document}";
+    const mainUnit = planLatex(source).units[0];
+    const key = await hash(
+      JSON.stringify([
+        "hjfy-lite-v1",
+        "control-space-cache",
+        mainUnit.text,
+        mainUnit.protected,
+      ]),
+    );
+    const result = await translateLatexProject(
+      new Map([["main.tex", source]]),
+      {
+        cacheKey: "control-space-cache",
+        translate: async () => assert.fail("Must reuse existing cache"),
+      },
+      {
+        read: async (requested) => {
+          assert.equal(requested, key);
+          return cached;
+        },
+        write: async () => assert.fail("Must preserve cached text"),
+      },
+      hash,
+      () => {},
+      () => {},
+    );
+    assert.equal(result.requests, 0);
+    assert.equal(result.cacheHits, 1);
+    assert.ok(
+      result.files.get("main.tex").includes("\\policyfull\\ （\\policyname）"),
+    );
+  }
+});
+
 test("adjacent protected tokens keep lexical boundaries without changing control symbols", () => {
   const unit = {
     text: "A result [[HJFY_0]][[HJFY_1]].",
@@ -683,6 +939,9 @@ test("installed TeX is discovered completely and compile arguments preserve isol
     assert.ok(args.includes(option));
   assert.ok(!args.includes("-pdfxe"));
   assert.ok(texArguments(local, "main.tex", "out").includes("-pdfxe"));
+  const tolerant = texArguments(local, "main.tex", "out", false, true);
+  assert.ok(tolerant.includes("-f"));
+  assert.ok(!tolerant.includes("-halt-on-error"));
   assert.ok(
     texArguments(
       { ...local, bundledBibliography: true },
@@ -848,6 +1107,163 @@ test("captionof translates the caption without touching the float type, options 
   assert.ok(output.includes(String.raw`\cite{key}`));
   assert.ok(output.includes(String.raw`\label{fig:teaser}`));
   assert.doesNotMatch(output, /The result uses/);
+});
+
+test("title hooks discover figure inputs and reuse unaffected paragraph caches", async () => {
+  const source = String.raw`\documentclass{article}
+\begin{document}
+\makeatletter
+\g@addto@macro\@maketitle{\input{sec/teaser}}
+\makeatother
+\maketitle
+The main paragraph.
+\end{document}`;
+  const teaser = String.raw`\begin{minipage}{\textwidth}
+\includegraphics{figures/teaser.pdf}
+\captionof{figure}{\textbf{Overview.} We scale human data with $x$ fixed.}
+\label{fig:teaser}
+\end{minipage}`;
+  const mainUnit = planLatex(source).units[0];
+  const cacheKey = "title-hook";
+  const oldKey = await hash(
+    JSON.stringify([
+      "hjfy-lite-v1",
+      cacheKey,
+      mainUnit.text,
+      mainUnit.protected,
+    ]),
+  );
+  const cache = new Map([[oldKey, translateProse(mainUnit.text)]]);
+  const run = () =>
+    translateLatexProject(
+      new Map([
+        ["main.tex", source],
+        ["sec/teaser.tex", teaser],
+      ]),
+      {
+        cacheKey,
+        translate: async (text) => {
+          const segments = JSON.parse(text).segments;
+          assert.equal(segments.length, 1);
+          assert.match(segments[0].text, /We scale human data/);
+          return translate(text);
+        },
+      },
+      {
+        read: async (key) => cache.get(key),
+        write: async (key, value) => {
+          cache.set(key, value);
+        },
+      },
+      hash,
+      () => {},
+      () => {},
+    );
+  const result = await run();
+  assert.equal(result.cacheHits, 1);
+  assert.equal(result.requests, 1);
+  assert.ok(
+    result.files
+      .get("main.tex")
+      .includes(String.raw`\g@addto@macro\@maketitle{\input{sec/teaser}}`),
+  );
+  assert.doesNotMatch(
+    result.files.get("sec/teaser.tex"),
+    /We scale human data/,
+  );
+  assert.ok(
+    result.files.get("sec/teaser.tex").includes(String.raw`\label{fig:teaser}`),
+  );
+  assert.equal((await run()).requests, 0);
+});
+
+test("twocolumn title content exposes captions and preserves surrounding layout", () => {
+  const source = String.raw`\documentclass{article}
+\begin{document}
+\twocolumn[{%
+\renewcommand\twocolumn[1][]{#1}%
+\maketitle
+\begin{center}
+\includegraphics[width=\textwidth]{teaser.pdf}
+\caption{\textbf{Paradigm shift.} RGB $\rightarrow$ 3D geometry.}
+\label{fig:teaser}
+\end{center}%
+}]
+{\footnotetext{An author note.}}
+The main paragraph.
+\end{document}`;
+  const { units } = planLatex(source);
+  assert.equal(units.length, 2);
+  const output = applyLatexUnits(
+    source,
+    units,
+    units.map((unit) => translateProse(unit.text)),
+  );
+  assert.doesNotMatch(output, /Paradigm shift|3D geometry|The main paragraph/);
+  assert.ok(output.includes(String.raw`\footnotetext{An author note.}`));
+  assert.ok(output.includes(String.raw`\renewcommand\twocolumn[1][]{#1}`));
+  assert.ok(
+    output.includes(String.raw`\includegraphics[width=\textwidth]{teaser.pdf}`),
+  );
+  assert.ok(output.includes(String.raw`$\rightarrow$`));
+  assert.equal(
+    applyLatexUnits(
+      source,
+      units,
+      units.map((unit) => unit.text),
+    ),
+    source,
+  );
+});
+
+test("zero-argument figure macros expose captions while other macro contents stay opaque", () => {
+  for (const command of [
+    "newcommand",
+    "renewcommand",
+    "providecommand",
+    "DeclareRobustCommand",
+  ]) {
+    for (const count of ["", "[0]"]) {
+      const prefix = `\\${command}{\\teaserfigure}${count}{`;
+      const source =
+        prefix +
+        String.raw`%
+Layout text stays opaque.
+\includegraphics{figures/teaser.pdf}
+\captionof{figure}{\textbf{Native actions.} We predict $\hat a$ from video.}
+\label{fig:teaser}}
+\newcommand{\methodname}{Native LAM}
+\newcommand{\dollar}{$}
+\newcommand{\examplecaption}{% \caption{Comment stays opaque.}
+$}
+\newcommand{\custom}[1]{\caption{Keep argument #1 verbatim.}}
+\newcommand{\default}[1][Video]{\caption{Keep default #1 verbatim.}}
+\begin{verbatim}\newcommand{\example}{\caption{Example stays opaque.}}\end{verbatim}
+\teaserfigure`;
+      const { units } = planLatex(source, true);
+      assert.equal(units.length, 1);
+      assert.match(units[0].text, /We predict/);
+      const output = applyLatexUnits(
+        source,
+        units,
+        units.map((unit) => translateProse(unit.text)),
+      );
+      assert.doesNotMatch(output, /Native actions|We predict/);
+      assert.ok(output.startsWith(prefix + "%\nLayout text stays opaque."));
+      assert.equal(
+        output.slice(output.indexOf("\\label")),
+        source.slice(source.indexOf("\\label")),
+      );
+      assert.equal(
+        applyLatexUnits(
+          source,
+          units,
+          units.map((unit) => unit.text),
+        ),
+        source,
+      );
+    }
+  }
 });
 
 test("a preamble abstract environment exposes its prose and restores preamble scanning", () => {
@@ -1331,6 +1747,139 @@ Second observation $y$ confirms the result.
   }
 });
 
+test("non-JSON models switch to individual paragraphs and reuse validated caches", async () => {
+  const paragraphs = Array.from(
+    { length: 70 },
+    (_, i) => `Result ${i} with $x_${i}$.`,
+  );
+  const files = new Map([
+    [
+      "main.tex",
+      "\\documentclass{article}\\begin{document}\n" +
+        paragraphs.join("\n\n") +
+        "\n\\end{document}",
+    ],
+  ]);
+  const values = new Map(),
+    singles = [],
+    diagnostics = [],
+    updates = [];
+  let batchCalls = 0;
+  const run = () =>
+    translateLatexProject(
+      files,
+      {
+        cacheKey: "paragraph-compatibility",
+        translate: async (text) => {
+          batchCalls++;
+          // Reproduce a model that ignores JSON and translates only the first segment.
+          return translateProse(JSON.parse(text).segments[0].text);
+        },
+        translateParagraph: async (text, feedback) => {
+          assert.ok(!text.includes('"segments"'));
+          assert.equal(feedback, "");
+          singles.push(text);
+          return translateProse(text);
+        },
+        diagnostic: async (record) => diagnostics.push(record),
+      },
+      {
+        read: async (key) => values.get(key),
+        write: async (key, value) => values.set(key, value),
+      },
+      hash,
+      (text) => updates.push(text),
+      () => {},
+    );
+  const result = await run();
+  assert.equal(values.size, 70);
+  assert.equal(new Set(singles).size, 70);
+  assert.equal(singles.length, 70);
+  assert.ok(batchCalls >= 2 && batchCalls <= 4);
+  assert.equal(result.requests, batchCalls + singles.length);
+  assert.equal(diagnostics.length, batchCalls);
+  assert.ok(updates.some((text) => text.includes("改为逐段兼容翻译")));
+  for (let i = 0; i < 70; i++)
+    assert.ok(result.files.get("main.tex").includes(`$x_${i}$`));
+  const second = await run();
+  assert.equal(second.cacheHits, 70);
+  assert.equal(second.requests, 0);
+  assert.deepEqual(result.files, second.files);
+});
+
+test("paragraph fallback validates content, bounds retries and honors cancellation", async () => {
+  for (const mode of ["markers", "syntax", "empty", "cancel", "transport"]) {
+    let batchCalls = 0,
+      paragraphCalls = 0,
+      cancelled = false;
+    const values = new Map(),
+      diagnostics = [];
+    await assert.rejects(
+      translateLatexProject(
+        new Map([
+          [
+            "main.tex",
+            String.raw`\documentclass{article}\begin{document}A result with $x$.\end{document}`,
+          ],
+        ]),
+        {
+          cacheKey: "invalid-paragraph-" + mode,
+          translate: async () => {
+            batchCalls++;
+            return "译文[[HJFY_0]]";
+          },
+          translateParagraph: async (_text, feedback) => {
+            paragraphCalls++;
+            if (paragraphCalls > 1) {
+              assert.match(feedback, /without JSON/);
+              assert.ok(!feedback.includes("Return valid JSON"));
+            }
+            if (mode === "cancel") cancelled = true;
+            if (mode === "transport") throw modelRequestFailure(401);
+            if (mode === "markers") return "丢失公式";
+            if (mode === "syntax")
+              return String.raw`译文[[HJFY_0]]\input{evil}`;
+            if (mode === "empty") return "";
+            return "译文[[HJFY_0]]";
+          },
+          diagnostic: async (record) => diagnostics.push(record),
+        },
+        {
+          read: async (key) => values.get(key),
+          write: async (key, value) => values.set(key, value),
+        },
+        hash,
+        () => {},
+        () => {
+          if (cancelled) throw Error("cancelled");
+        },
+      ),
+      mode === "markers"
+        ? /保护标记/
+        : mode === "syntax"
+          ? /TeX/
+          : mode === "empty"
+            ? /空译文/
+            : mode === "transport"
+              ? /401/
+              : /cancelled/,
+    );
+    const immediate = ["cancel", "transport"].includes(mode);
+    assert.equal(batchCalls, 2);
+    assert.equal(paragraphCalls, immediate ? 1 : 2);
+    assert.equal(values.size, 0);
+    assert.equal(diagnostics.length, immediate ? 2 : 4);
+    if (mode === "markers") {
+      assert.match(diagnostics[2].request, /A result/);
+      assert.deepEqual(diagnostics[2].issues[0].missing, ["[[HJFY_0]]"]);
+      assert.deepEqual(
+        diagnostics.map((record) => record.attempt),
+        [1, 2, 3, 4],
+      );
+    }
+  }
+});
+
 test("batch validation rejects empty segments, injected syntax and text outside JSON and honors cancellation", async () => {
   const files = new Map([
     [
@@ -1661,6 +2210,14 @@ test("invalid batch identity never contaminates cache and diagnostic failures pr
         threeParagraphs,
         {
           cacheKey: "identity-" + mode,
+          ...(mode !== "malformed"
+            ? {
+                translateParagraph: async () =>
+                  assert.fail(
+                    "Invalid identities must not enable paragraph mode",
+                  ),
+              }
+            : {}),
           diagnostic: async (record) => {
             diagnostics++;
             assert.ok(record.request.includes("First useful"));
@@ -2038,6 +2595,26 @@ test("API contract handles both protocols, rejects truncated output and keeps cr
     ).body.messages[0].content.endsWith("Copy tokens exactly"),
   );
   assert.ok(!JSON.stringify(chat).includes("secret"));
+  for (const protocol of ["chat-completions", "responses"]) {
+    const request = modelRequest(
+      { ...config, protocol },
+      "A paragraph [[HJFY_0]]",
+      "Retry feedback",
+      "paragraph",
+    );
+    const instructions =
+      protocol === "responses"
+        ? request.body.instructions
+        : request.body.messages[0].content;
+    const input =
+      protocol === "responses"
+        ? request.body.input
+        : request.body.messages[1].content;
+    assert.equal(input, "A paragraph [[HJFY_0]]");
+    assert.match(instructions, /without JSON/);
+    assert.ok(instructions.endsWith("Retry feedback"));
+    assert.ok(!JSON.stringify(request).includes("secret"));
+  }
   assert.equal(
     modelResponse(config.protocol, {
       choices: [{ finish_reason: "stop", message: { content: "译文" } }],

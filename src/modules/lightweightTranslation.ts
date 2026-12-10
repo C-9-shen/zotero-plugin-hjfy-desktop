@@ -1,6 +1,7 @@
 import { getPref } from "../utils/prefs";
 import { readSourceArchive } from "../utils/sourceArchive";
 import { parseArxivId } from "../utils/arxivId";
+import { assertCompletePdf } from "../utils/pdfValidation";
 import {
   modelRequest,
   modelResponse,
@@ -96,12 +97,23 @@ export class LightweightTranslation {
   private static processes = new Set<any>();
   private static localProcesses = new Set<any>();
   private static compilerQueue = new TaskQueue(1);
-  private static completed = new Map<string, string>();
+  private static completed = new Map<
+    string,
+    { job: string; warnings: boolean }
+  >();
+
+  static hasWarnings(output: string) {
+    return this.completed.get(output)?.warnings || false;
+  }
 
   static async cleanup(output: string) {
-    const job = this.completed.get(output);
-    if (!job) return;
-    await IOUtils.remove(job, { recursive: true, ignoreAbsent: true });
+    const completed = this.completed.get(output);
+    if (!completed) return;
+    if (!completed.warnings)
+      await IOUtils.remove(completed.job, {
+        recursive: true,
+        ignoreAbsent: true,
+      });
     this.completed.delete(output);
   }
 
@@ -290,7 +302,7 @@ export class LightweightTranslation {
               texCache,
               log,
               check,
-              texEnvironment(selected),
+              texEnvironment(selected, PathUtils.parent(main)!),
             ),
           async () => {
             update("检测到缺失或过旧的 TeX 依赖，正在自动补齐兼容环境…");
@@ -349,19 +361,29 @@ export class LightweightTranslation {
           await IOUtils.makeDirectory(PathUtils.parent(target)!, {
             createAncestors: true,
           });
-          if (sourceFiles.has(entry.path)) {
+          let source = sourceFiles.get(entry.path);
+          if (source === undefined && /\.(?:cls|sty)$/i.test(entry.path)) {
+            try {
+              source = new TextDecoder("utf-8", { fatal: true }).decode(
+                entry.data,
+              );
+            } catch {
+              // Keep legacy-encoded templates byte-for-byte intact.
+            }
+          }
+          if (source !== undefined) {
             // Compile a compatible copy without changing source extraction or
-            // translation cache keys. Apply to included TeX files as well.
-            const prepared = prepareTectonicSource(
-              sourceFiles.get(entry.path)!,
-            );
+            // translation cache keys. Include local classes and packages,
+            // which can execute pdfTeX-only settings during documentclass.
+            const prepared = prepareTectonicSource(source);
             if (prepared.lines.length)
               log(
-                `[XeTeX 兼容] ${entry.path} 第 ${prepared.lines.join("、")} 行：跳过仅适用于 pdfTeX 的指令。`,
+                `[XeTeX 兼容] ${entry.path} 第 ${prepared.lines.join("、")} 行：适配 pdfTeX 专用设置。`,
               );
-            const bibliography = bundledBibliography
-              ? prepareBundledBibliography(prepared.source)
-              : { source: prepared.source, replacements: 0 };
+            const bibliography =
+              bundledBibliography && sourceFiles.has(entry.path)
+                ? prepareBundledBibliography(prepared.source)
+                : { source: prepared.source, replacements: 0 };
             if (bibliography.replacements)
               log(
                 `[文献兼容] ${entry.path}：使用归档自带的 ${bibliographyPath}，保留原文献条目与引用键，避免 BibTeX 覆盖。`,
@@ -400,13 +422,15 @@ export class LightweightTranslation {
         ...mainFile.split("/"),
       );
       update("翻译前检查整篇论文的 TeX 依赖与中文兼容性…");
+      const compileWarnings: string[] = [];
       try {
         await compileProject(preflightMain, preflightOutput, true);
       } catch (error) {
         check();
-        throw new Error(
-          `翻译前全文编译预检未通过，尚未调用模型。${error instanceof Error ? error.message : String(error)}`,
-        );
+        const warning = `翻译前全文编译预检未通过：${error instanceof Error ? error.message : String(error)}`;
+        compileWarnings.push(warning);
+        log(`[编译预检警告] ${warning}`);
+        update("编译预检未通过，继续翻译可解析内容；完成后将尝试容错生成 PDF…");
       }
       update("正在解析 LaTeX 正文…");
       const hash = async (value: string) => {
@@ -421,6 +445,74 @@ export class LightweightTranslation {
         ).join("");
       };
       let httpRequests = 0;
+      const translateWithModel = async (
+        text: string,
+        feedback = "",
+        format: "batch" | "paragraph" = "batch",
+      ) => {
+        check();
+        const request = modelRequest(config, text, feedback, format);
+        const response = await retryModelRequest(
+          async () => {
+            let xhr: XMLHttpRequest | undefined;
+            try {
+              httpRequests++;
+              return await Zotero.HTTP.request("POST", request.url, {
+                body: JSON.stringify(request.body),
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(config.key
+                    ? { Authorization: `Bearer ${config.key}` }
+                    : {}),
+                },
+                timeout: 120000,
+                errorDelayMax: 0,
+                logBodyLength: 0,
+                followRedirects: false,
+                requestObserver: (request: XMLHttpRequest) => {
+                  xhr = request;
+                  this.requests.add(request);
+                },
+              });
+            } catch (error) {
+              check();
+              // Read only the status and Retry-After header. Never log the
+              // exception text, full HTTP response or authorization header.
+              const status = Number(
+                (error as { status?: number })?.status || xhr?.status || 0,
+              );
+              let retryAfter: string | null = null;
+              try {
+                retryAfter = xhr?.getResponseHeader("Retry-After") || null;
+              } catch {
+                // Network failures may not expose response headers.
+              }
+              throw modelRequestFailure(status, retryAfter);
+            } finally {
+              if (xhr) this.requests.delete(xhr);
+            }
+          },
+          async (milliseconds) => {
+            // Keep plugin shutdown responsive during backoff.
+            while (milliseconds > 0) {
+              check();
+              const step = Math.min(milliseconds, 250);
+              await Zotero.Promise.delay(step);
+              milliseconds -= step;
+            }
+            check();
+          },
+          check,
+          update,
+        );
+        let data;
+        try {
+          data = JSON.parse(response.responseText || "");
+        } catch {
+          throw new Error("模型服务未返回有效的 API JSON。");
+        }
+        return modelResponse(config.protocol, data);
+      };
       const result = await translateLatexProject(
         files,
         {
@@ -440,70 +532,9 @@ export class LightweightTranslation {
               record,
             );
           },
-          translate: async (text, feedback) => {
-            check();
-            const request = modelRequest(config, text, feedback);
-            const response = await retryModelRequest(
-              async () => {
-                let xhr: XMLHttpRequest | undefined;
-                try {
-                  httpRequests++;
-                  return await Zotero.HTTP.request("POST", request.url, {
-                    body: JSON.stringify(request.body),
-                    headers: {
-                      "Content-Type": "application/json",
-                      ...(config.key
-                        ? { Authorization: `Bearer ${config.key}` }
-                        : {}),
-                    },
-                    timeout: 120000,
-                    errorDelayMax: 0,
-                    logBodyLength: 0,
-                    followRedirects: false,
-                    requestObserver: (request: XMLHttpRequest) => {
-                      xhr = request;
-                      this.requests.add(request);
-                    },
-                  });
-                } catch (error) {
-                  check();
-                  // Read only the status and Retry-After header. Never log the
-                  // exception text, full HTTP response or authorization header.
-                  const status = Number(
-                    (error as { status?: number })?.status || xhr?.status || 0,
-                  );
-                  let retryAfter: string | null = null;
-                  try {
-                    retryAfter = xhr?.getResponseHeader("Retry-After") || null;
-                  } catch {
-                    // Network failures may not expose response headers.
-                  }
-                  throw modelRequestFailure(status, retryAfter);
-                } finally {
-                  if (xhr) this.requests.delete(xhr);
-                }
-              },
-              async (milliseconds) => {
-                // Keep plugin shutdown responsive during backoff.
-                while (milliseconds > 0) {
-                  check();
-                  const step = Math.min(milliseconds, 250);
-                  await Zotero.Promise.delay(step);
-                  milliseconds -= step;
-                }
-                check();
-              },
-              check,
-              update,
-            );
-            let data;
-            try {
-              data = JSON.parse(response.responseText || "");
-            } catch {
-              throw new Error("模型服务未返回有效的 API JSON。");
-            }
-            return modelResponse(config.protocol, data);
-          },
+          translate: (text, feedback) => translateWithModel(text, feedback),
+          translateParagraph: (text, feedback) =>
+            translateWithModel(text, feedback, "paragraph"),
         },
         {
           read: async (key) => {
@@ -540,24 +571,77 @@ export class LightweightTranslation {
       update(
         `正在使用${compiler.kind === "portable" ? "便携" : compiler.kind === "managed" ? "自动配置的" : "本机"} TeX 编译译文 PDF…`,
       );
-      await compileProject(main, outputDirectory);
-      await IOUtils.readUTF8(
-        PathUtils.join(
-          outputDirectory,
-          PathUtils.filename(main)!.replace(/\.tex$/i, ".log"),
-        ),
-      ).then(assertResolvedReferences);
       const output = PathUtils.join(
         outputDirectory,
         PathUtils.filename(main)!.replace(/\.tex$/i, ".pdf"),
       );
-      if (
-        !(await IOUtils.exists(output)) ||
-        String.fromCharCode(
-          ...(await IOUtils.read(output, { maxBytes: 5 })),
-        ) !== "%PDF-"
-      )
-        throw new Error("TeX 未生成有效的 PDF。");
+      const validPdf = async () => {
+        if (!(await IOUtils.exists(output))) return false;
+        try {
+          assertCompletePdf(await IOUtils.read(output));
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      let finalFailure = "";
+      try {
+        await compileProject(main, outputDirectory);
+      } catch (error) {
+        check();
+        finalFailure = error instanceof Error ? error.message : String(error);
+        compileWarnings.push(`常规译文编译失败：${finalFailure}`);
+        log(`[译文编译警告] ${finalFailure}`);
+        if (!(await validPdf()) && compiler.kind !== "portable") {
+          update("常规编译未完成，正在尝试容错编译并保留可生成页面…");
+          try {
+            await this.runCompiler(
+              compiler.command,
+              texArguments(compiler, main, outputDirectory, false, true),
+              PathUtils.parent(main)!,
+              texCache,
+              log,
+              check,
+              texEnvironment(compiler, PathUtils.parent(main)!),
+            );
+          } catch (tolerantError) {
+            check();
+            const warning =
+              tolerantError instanceof Error
+                ? tolerantError.message
+                : String(tolerantError);
+            compileWarnings.push(`容错编译仍报告错误：${warning}`);
+            log(`[容错编译警告] ${warning}`);
+          }
+        }
+      }
+      const logPath = PathUtils.join(
+        outputDirectory,
+        PathUtils.filename(main)!.replace(/\.tex$/i, ".log"),
+      );
+      if (await IOUtils.exists(logPath)) {
+        try {
+          assertResolvedReferences(await IOUtils.readUTF8(logPath));
+        } catch (error) {
+          const warning =
+            error instanceof Error ? error.message : String(error);
+          compileWarnings.push(warning);
+          log(`[引用检查警告] ${warning}`);
+        }
+      }
+      if (!(await validPdf()))
+        throw new Error(
+          `TeX 未生成有效的 PDF。${finalFailure ? `\n${finalFailure}` : ""}`,
+        );
+      if (compileWarnings.length) {
+        await IOUtils.writeJSON(PathUtils.join(job, "compile-warnings.json"), {
+          warnings: compileWarnings,
+        });
+        log(
+          `已生成容错 PDF；发现 ${compileWarnings.length} 项编译警告，日志与诊断目录将保留。`,
+        );
+        update("已生成容错 PDF；编译警告已写入日志并保留诊断目录。");
+      }
       await IOUtils.writeJSON(PathUtils.join(job, "result.json"), {
         arxivId,
         main: result.main,
@@ -567,11 +651,15 @@ export class LightweightTranslation {
         output,
         backend: "lightweight-v1",
         compiler: compiler.kind,
+        compileWarnings,
       });
       log(
         `翻译 ${result.requested} 段，缓存 ${result.cacheHits} 段，模型请求 ${httpRequests} 次；译文源码保存在 ${project}`,
       );
-      this.completed.set(output, job);
+      this.completed.set(output, {
+        job,
+        warnings: compileWarnings.length > 0,
+      });
       return output;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

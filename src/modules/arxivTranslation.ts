@@ -1,9 +1,11 @@
 import { getString } from "../utils/locale";
 import { parseArxivId, parseArxivExtra } from "../utils/arxivId";
+import { alphaXivPaperUrl, extractAlphaXivArxivId } from "../utils/alphaXiv";
 import { DesktopTranslation } from "./desktopTranslation";
 import { LightweightTranslation } from "./lightweightTranslation";
 import { PdfTranslation } from "./pdfTranslation";
 import { getPref } from "../utils/prefs";
+import { assertCompletePdf } from "../utils/pdfValidation";
 import { TranslationProgressNote } from "./translationProgressNote";
 import { findOriginalPdf, openTranslationReaders } from "./translationReader";
 import {
@@ -16,9 +18,7 @@ type TranslationSource =
   | { kind: "pdf"; id: string; attachment: Zotero.Item };
 
 function isAlphaXivPaper(item: Zotero.Item): boolean {
-  return /^https?:\/\/(?:www\.)?alphaxiv\.org\/abs\/[\w.-]+\/?(?:[?#].*)?$/i.test(
-    String(item.getField("url") || "").trim(),
-  );
+  return Boolean(alphaXivPaperUrl(String(item.getField("url") || "")));
 }
 
 export class ArxivTranslationFactory {
@@ -95,7 +95,7 @@ export class ArxivTranslationFactory {
     update: (text: string) => void,
   ) {
     if (!item.isRegularItem()) throw new Error("请选择文献条目进行翻译。");
-    const source = await this.getTranslationSource(item);
+    let source = await this.getTranslationSource(item);
     // A queued item may have gained a translation while waiting.
     const existing = await this.openExistingTranslation(item, update, source);
     if (existing) return existing;
@@ -105,6 +105,42 @@ export class ArxivTranslationFactory {
       update(text);
     };
     try {
+      const alphaUrl = alphaXivPaperUrl(String(item.getField("url") || ""));
+      if (source?.kind !== "arxiv" && alphaUrl) {
+        report("正在从 alphaXiv 页面查找对应的 arXiv 论文…");
+        let id: string | null = null;
+        try {
+          const response = await Zotero.HTTP.request("GET", alphaUrl, {
+            responseType: "document",
+            timeout: 15000,
+            errorDelayMax: 0,
+            logBodyLength: 0,
+          });
+          if (
+            response.response &&
+            alphaXivPaperUrl(response.responseURL || alphaUrl)
+          )
+            id = extractAlphaXivArxivId(response.response);
+        } catch {
+          report("alphaXiv 页面读取失败，将检查本地原文 PDF。");
+        }
+        if (!addon.data.alive) throw new Error("翻译任务已取消。");
+        if (id) {
+          source = { kind: "arxiv", id };
+          report(`从 alphaXiv 页面识别到 arXiv：${id}`);
+          const resolved = await this.openExistingTranslation(
+            item,
+            report,
+            source,
+          );
+          if (resolved) {
+            await progress.remove();
+            return resolved;
+          }
+        } else {
+          report("未能确认对应的 arXiv 论文，将检查本地原文 PDF。");
+        }
+      }
       if (!source) {
         if (isAlphaXivPaper(item))
           throw new Error("请先下载或添加此 alphaXiv 条目的原文 PDF 附件。");
@@ -113,6 +149,7 @@ export class ArxivTranslationFactory {
       const log = (text: string) => progress.log(text);
       let output: string;
       let cleanup: (path: string) => Promise<void>;
+      let keepLog = false;
       if (source.kind === "pdf") {
         const file = await source.attachment.getFilePathAsync();
         if (!file) throw new Error("找不到本地原文 PDF，请重新下载附件。");
@@ -131,6 +168,9 @@ export class ArxivTranslationFactory {
             : DesktopTranslation;
         report(`arXiv：${source.id}`);
         output = await backend.translate(source.id, report, log);
+        keepLog =
+          backend === LightweightTranslation &&
+          LightweightTranslation.hasWarnings(output);
         cleanup = (path) => backend.cleanup(path);
       }
       report("正在添加翻译附件…");
@@ -141,8 +181,16 @@ export class ArxivTranslationFactory {
         source.kind,
       );
       await cleanup(output);
-      await progress.remove();
-      report("翻译已完成，PDF 已添加到当前文献附件。");
+      if (keepLog) {
+        await progress.finish(
+          "完成（有警告）",
+          "PDF 已添加到当前文献附件；编译错误和诊断目录已保留在日志中。",
+        );
+        update("翻译已完成并生成容错 PDF；请查看保留的日志。");
+      } else {
+        await progress.remove();
+        report("翻译已完成，PDF 已添加到当前文献附件。");
+      }
       return attachment;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -266,12 +314,25 @@ export class ArxivTranslationFactory {
       kind,
     );
     const copyPath = PathUtils.join(PathUtils.parent(outputPath)!, filename);
+    assertCompletePdf(await IOUtils.read(outputPath));
     await IOUtils.copy(outputPath, copyPath);
     try {
       const attachment = await Zotero.Attachments.importFromFile({
         file: copyPath,
         parentItemID: item.id,
       });
+      try {
+        const parsed = await Zotero.PDFWorker.getFullText(attachment.id, 1);
+        if (!parsed || !(parsed.totalPages > 0) || !(parsed.extractedPages > 0))
+          throw new Error("PDF 没有可读取页面。");
+      } catch (error) {
+        // The just-imported copy is ours; keep the compiler source/output for
+        // diagnosis, but do not leave an unreadable attachment in the library.
+        await attachment.eraseTx();
+        throw new Error(
+          `Zotero 无法读取译文 PDF，已撤回本次无效附件。${error instanceof Error ? error.message : String(error)}\n译文文件：${outputPath}`,
+        );
+      }
       attachment.setField(
         "title",
         `幻觉翻译 - ${item.getDisplayTitle()} (${kind === "arxiv" ? sourceId : "PDF"})`,
@@ -335,6 +396,15 @@ export class ArxivTranslationFactory {
           : false;
 
       if (existingFilename === filename && fileExists) {
+        try {
+          const path = await attachment.getFilePathAsync();
+          if (!path) continue;
+          assertCompletePdf(await IOUtils.read(path));
+        } catch {
+          // Keep old broken attachments, but let a retry generate a fresh PDF
+          // instead of repeatedly opening a truncated result from older builds.
+          continue;
+        }
         return attachment;
       }
     }

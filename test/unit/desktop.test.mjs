@@ -17,8 +17,11 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { Buffer } from "node:buffer";
+import { URL } from "node:url";
 import { createHash } from "node:crypto";
 import { gzipSync } from "fflate";
+import { DOMParser } from "@xmldom/xmldom";
+import { pdfFixture } from "./pdfFixture.mjs";
 
 const bundle = await build({
   stdin: {
@@ -32,7 +35,8 @@ const bundle = await build({
       export { openTranslationReaders } from './src/modules/translationReader';
       export { readSourceArchive } from './src/utils/sourceArchive';
       export { getPageProgress, getPageScrollTop } from './src/utils/pageProgress';
-      export { parseArxivId, parseArxivExtra } from './src/utils/arxivId';`,
+      export { parseArxivId, parseArxivExtra } from './src/utils/arxivId';
+      export { alphaXivPaperUrl, extractAlphaXivArxivId } from './src/utils/alphaXiv';`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -54,6 +58,8 @@ const {
   getPageScrollTop,
   parseArxivId,
   parseArxivExtra,
+  alphaXivPaperUrl,
+  extractAlphaXivArxivId,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
 );
@@ -94,6 +100,14 @@ test("desktop sources preserve template author definitions without hiding prose 
     main.includes(String.raw`\PassOptionsToPackage{no-math}{fontspec}`),
   );
   assert.ok(main.includes("A useful finding."));
+  assert.equal(
+    prepareDesktopSource(
+      "\\LoadClass{article}\n\\pdfminorversion=7\n\\setlength{\\pdfpagewidth}{210mm}",
+    ),
+    "\\LoadClass{article}\n" +
+      " ".repeat("\\pdfminorversion=7".length) +
+      "\n\\setlength{\\pdfpagewidth}{210mm}",
+  );
 });
 
 test("page-relative scrolling preserves progress across zoom and unequal page heights", () => {
@@ -137,6 +151,9 @@ test("arXiv identifiers retain explicit versions and reject unrelated URLs", () 
     "10.48550/arXiv.2610.34593v1",
     "https://arxiv.org/abs/2610.34593v1",
     "https://arxiv.org/pdf/2610.34593v1.pdf?download=1",
+    "https://www.alphaxiv.org/abs/2610.34593v1?view=1",
+    "https://alphaxiv.org/abs/2610.34593v1",
+    "https://alphaxiv.org/abs/2610.34593v1/",
   ]) {
     assert.equal(parseArxivId(value), "2610.34593v1");
   }
@@ -145,12 +162,79 @@ test("arXiv identifiers retain explicit versions and reject unrelated URLs", () 
     null,
   );
   assert.equal(parseArxivId("2610.34593v0"), null);
+  assert.equal(
+    parseArxivId("https://alphaxiv.org.evil.test/abs/2610.34593v1"),
+    null,
+  );
+  assert.equal(
+    parseArxivId(
+      "https://alphaxiv.org/abs/2611.jepa-latent-maps-content-geometry",
+    ),
+    null,
+  );
   assert.equal(parseArxivId("2610.34593v1/../../file"), null);
   assert.equal(parseArxivId("hep-th/9901001v2"), "hep-th/9901001v2");
   assert.equal(
     parseArxivExtra("Other: value\narXiv ID: 2610.34593v1"),
     "2610.34593v1",
   );
+});
+
+const alphaPage = (html) => new DOMParser().parseFromString(html, "text/html");
+
+test("alphaXiv metadata resolves the current paper and ignores body references and scripts", async () => {
+  const fixture = await readFile(
+    new URL("../fixtures/alphaxiv-paper.html", import.meta.url),
+    "utf8",
+  );
+  assert.equal(extractAlphaXivArxivId(alphaPage(fixture)), "2611.35007v1");
+  for (const metadata of [
+    '<meta content="arXiv:2611.35007v1" name="citation_arxiv_id" />',
+    '<meta name="citation_doi" content="10.48550/arXiv.2611.35007v1" />',
+    '<link href="https://alphaxiv.org/abs/2611.35007v1" rel="canonical" />',
+    '<meta property="og:url" content="https://www.alphaxiv.org/abs/2611.35007v1" />',
+    '<meta name="citation_pdf_url" content="https://arxiv.org/pdf/2611.35007v1.pdf" />',
+  ])
+    assert.equal(
+      extractAlphaXivArxivId(
+        alphaPage(`<html><head>${metadata}</head><body></body></html>`),
+      ),
+      "2611.35007v1",
+    );
+  for (const metadata of [
+    "",
+    '<script>const paper = { arxivId: "2611.35007" }</script>',
+    '<meta name="description" content="References arXiv:2611.35007" />',
+    '<meta name="citation_doi" content="10.5281/zenodo.24356797" />',
+    '<link rel="canonical" href="https://alphaxiv.org.evil.test/abs/2611.35007" />',
+    '<meta name="citation_pdf_url" content="https://pdfs.assets.alphaxiv.org.evil.test/2611.35007v1.pdf" />',
+    '<meta name="citation_arxiv_id" content="2611.35007" /><link rel="canonical" href="https://alphaxiv.org/abs/2501.12948" />',
+    '<meta name="citation_arxiv_id" content="2611.35007v1" /><meta name="citation_pdf_url" content="https://pdfs.assets.alphaxiv.org/2611.35007v2.pdf" />',
+  ])
+    assert.equal(
+      extractAlphaXivArxivId(
+        alphaPage(
+          `<html><head>${metadata}</head><body><a href="https://arxiv.org/abs/2501.12948">Citation</a><meta name="citation_arxiv_id" content="2501.12948" /></body></html>`,
+        ),
+      ),
+      null,
+    );
+});
+
+test("alphaXiv lookup accepts only paper pages on the exact host", () => {
+  assert.equal(
+    alphaXivPaperUrl("http://www.alphaxiv.org/abs/2611.paper-slug?view=1#chat"),
+    "https://www.alphaxiv.org/abs/2611.paper-slug",
+  );
+  for (const value of [
+    "https://alphaxiv.org.evil.test/abs/2611.paper-slug",
+    "https://alphaxiv.org@evil.test/abs/2611.paper-slug",
+    "https://user:password@alphaxiv.org/abs/2611.paper-slug",
+    "https://alphaxiv.org:8443/abs/2611.paper-slug",
+    "https://alphaxiv.org/@user",
+    "file:///abs/2611.paper-slug",
+  ])
+    assert.equal(alphaXivPaperUrl(value), null);
 });
 
 test("item URL version takes precedence over an unversioned DOI", () => {
@@ -184,7 +268,9 @@ test("await attachment existence and distinguish revisions", async () => {
   globalThis.Zotero.Items.get = () => ({
     attachmentFilename: "paper_hjfy_arxiv_2610.34593v1.pdf",
     fileExists: async () => true,
+    getFilePathAsync: async () => "translated.pdf",
   });
+  globalThis.IOUtils = { read: async () => Buffer.from(pdfFixture()) };
   assert.ok(
     await Factory.findExistingTranslationAttachment(
       item,
@@ -195,6 +281,14 @@ test("await attachment existence and distinguish revisions", async () => {
     await Factory.findExistingTranslationAttachment(
       item,
       "paper_hjfy_arxiv_2610.34593v2.pdf",
+    ),
+    null,
+  );
+  globalThis.IOUtils.read = async () => Buffer.from("%PDF-1.5\ntruncated");
+  assert.equal(
+    await Factory.findExistingTranslationAttachment(
+      item,
+      "paper_hjfy_arxiv_2610.34593v1.pdf",
     ),
     null,
   );
@@ -450,11 +544,20 @@ test("successful attachment import uses the translated file and cleans its stagi
     path.join(os.tmpdir(), "hjfy-attachment-test-"),
   );
   const pdf = path.join(directory, "translated.pdf");
-  await writeFile(pdf, "translated fixture");
+  await writeFile(pdf, pdfFixture());
   let imported;
   let saved = false;
-  globalThis.IOUtils = { copy: copyFile, remove: rm };
+  let parserFailure = false,
+    removed = false;
+  globalThis.PathUtils = { join: path.join, parent: path.dirname };
+  globalThis.IOUtils = { copy: copyFile, remove: rm, read: readFile };
   globalThis.Zotero = {
+    PDFWorker: {
+      getFullText: async () => {
+        if (parserFailure) throw new Error("Invalid page tree");
+        return { totalPages: 1, extractedPages: 1 };
+      },
+    },
     Attachments: {
       importFromFile: async ({ file, parentItemID }) => {
         imported = {
@@ -467,6 +570,9 @@ test("successful attachment import uses the translated file and cleans its stagi
           saveTx: async () => {
             saved = true;
           },
+          eraseTx: async () => {
+            removed = true;
+          },
         };
       },
     },
@@ -477,12 +583,24 @@ test("successful attachment import uses the translated file and cleans its stagi
       pdf,
       "2610.34593v1",
     );
-    assert.equal(imported.content, "translated fixture");
+    assert.equal(imported.content, pdfFixture());
     assert.equal(imported.parentItemID, 17);
     assert.ok(imported.file.endsWith("2610.34593v1.pdf"));
     assert.ok(saved);
     await assert.rejects(readFile(imported.file));
-    assert.equal(await readFile(pdf, "utf8"), "translated fixture");
+    assert.equal(await readFile(pdf, "utf8"), pdfFixture());
+    parserFailure = true;
+    await assert.rejects(
+      Factory.savePdfAsAttachment(
+        { id: 17, getDisplayTitle: () => "Test paper" },
+        pdf,
+        "2610.34593v1",
+      ),
+      /已撤回本次无效附件/,
+    );
+    assert.equal(removed, true);
+    await assert.rejects(readFile(imported.file));
+    assert.equal(await readFile(pdf, "utf8"), pdfFixture());
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -520,7 +638,9 @@ test("translation menu opens readers directly and shows the task list once for a
     id: 750,
     attachmentFilename: "Paper_hjfy_arxiv_2610.34593v1.pdf",
     fileExists: async () => true,
+    getFilePathAsync: async () => "translated.pdf",
   };
+  globalThis.IOUtils = { read: async () => Buffer.from(pdfFixture()) };
   const item = (id, attachments) => ({
     id,
     libraryID: 910,
@@ -665,10 +785,12 @@ test("translation queue accepts new batches, limits parallel jobs, deduplicates 
 test("successful imports remove their progress note and diagnostics while failures retain their note", async () => {
   const originalTranslate = LightweightTranslation.translate;
   const originalCleanup = LightweightTranslation.cleanup;
+  const originalHasWarnings = LightweightTranslation.hasWarnings;
   const originalSave = Factory.savePdfAsAttachment;
   const events = [],
     notes = [];
-  let failing = false;
+  let failing = false,
+    warning = false;
   globalThis.addon = { data: { alive: true } };
   globalThis.ChromeUtils = {
     importESModule: () => ({ setTimeout, clearTimeout }),
@@ -712,6 +834,7 @@ test("successful imports remove their progress note and diagnostics while failur
   LightweightTranslation.cleanup = async () => {
     events.push("cleanup");
   };
+  LightweightTranslation.hasWarnings = () => warning;
   Factory.savePdfAsAttachment = async () => {
     events.push("import");
     return { id: 200 };
@@ -724,6 +847,14 @@ test("successful imports remove their progress note and diagnostics while failur
     await tick();
     assert.equal(events.filter((event) => event === "save-note").length, saved);
     events.length = 0;
+    warning = true;
+    await Factory.translateSingleItem(item);
+    assert.ok(events.includes("cleanup"));
+    assert.ok(!events.includes("erase-note"));
+    assert.ok(notes.at(-1).html.includes("完成（有警告）"));
+    assert.ok(notes.at(-1).html.includes("编译错误"));
+    events.length = 0;
+    warning = false;
     failing = true;
     await assert.rejects(Factory.translateSingleItem(item), /failure/);
     assert.ok(!events.includes("cleanup"));
@@ -733,7 +864,132 @@ test("successful imports remove their progress note and diagnostics while failur
   } finally {
     LightweightTranslation.translate = originalTranslate;
     LightweightTranslation.cleanup = originalCleanup;
+    LightweightTranslation.hasWarnings = originalHasWarnings;
     Factory.savePdfAsAttachment = originalSave;
+  }
+});
+
+test("alphaXiv page metadata reuses both arXiv backends without requiring a PDF attachment", async () => {
+  const originalTranslate = LightweightTranslation.translate;
+  const originalDesktop = DesktopTranslation.translate;
+  const originalCleanup = LightweightTranslation.cleanup;
+  const originalDesktopCleanup = DesktopTranslation.cleanup;
+  const originalSave = Factory.savePdfAsAttachment;
+  const originalIOUtils = globalThis.IOUtils;
+  const fixture = await readFile(
+    new URL("../fixtures/alphaxiv-paper.html", import.meta.url),
+    "utf8",
+  );
+  let url =
+    "https://www.alphaxiv.org/abs/2611.jepa-latent-maps-content-geometry?view=1";
+  let backend = "lightweight",
+    id = "2611.35007v1",
+    lookups = 0,
+    imported = 0,
+    cleaned = 0,
+    available = false;
+  const calls = [];
+  const opened = [];
+  const translated = {
+    id: 3,
+    attachmentFilename: "Alpha paper_hjfy_arxiv_2611.35007v1.pdf",
+    attachmentContentType: "application/pdf",
+    getField: () => "幻觉翻译 - Alpha paper",
+    fileExists: async () => true,
+    getFilePathAsync: async () => "translated.pdf",
+  };
+  const item = {
+    id: 502,
+    libraryID: 909,
+    isRegularItem: () => true,
+    getDisplayTitle: () => "Alpha paper",
+    getField: (name) => (name === "url" ? url : ""),
+    getBestAttachment: async () => null,
+    getAttachments: () => (available ? [translated.id] : []),
+  };
+  globalThis.addon = { data: { alive: true } };
+  globalThis.ChromeUtils = {
+    importESModule: () => ({ setTimeout, clearTimeout }),
+  };
+  globalThis.IOUtils = { read: async () => Buffer.from(pdfFixture()) };
+  globalThis.Zotero = {
+    Items: { get: () => translated },
+    Reader: { open: async (attachmentId) => opened.push(attachmentId) },
+    HTTP: {
+      request: async (method, pageUrl, options) => {
+        lookups++;
+        assert.equal(method, "GET");
+        assert.equal(
+          pageUrl,
+          "https://www.alphaxiv.org/abs/2611.jepa-latent-maps-content-geometry",
+        );
+        assert.equal(options.responseType, "document");
+        assert.equal(options.errorDelayMax, 0);
+        assert.ok(options.timeout <= 15000);
+        return { response: alphaPage(fixture), responseURL: pageUrl };
+      },
+    },
+    Prefs: { get: () => backend },
+    Item: class {
+      setNote() {}
+      async saveTx() {
+        this.id = 99;
+      }
+      async eraseTx() {}
+    },
+  };
+  LightweightTranslation.translate = async (paperId) => {
+    assert.equal(paperId, id);
+    calls.push("lightweight");
+    return "output.pdf";
+  };
+  DesktopTranslation.translate = async (paperId) => {
+    assert.equal(paperId, id);
+    calls.push("desktop");
+    return "output.pdf";
+  };
+  LightweightTranslation.cleanup = DesktopTranslation.cleanup = async () => {
+    cleaned++;
+  };
+  Factory.savePdfAsAttachment = async (_item, _output, paperId, kind) => {
+    imported++;
+    assert.equal(paperId, id);
+    assert.equal(kind, "arxiv");
+    return { id: 2 };
+  };
+  try {
+    const updates = [];
+    await Factory.translateSingleItem(item, (text) => updates.push(text));
+    assert.equal(lookups, 1, "Lookup must run once inside the queued task");
+    assert.ok(
+      updates.some((text) => text.includes("识别到 arXiv：2611.35007v1")),
+    );
+    backend = "desktop";
+    await Factory.translateSingleItem(item);
+    assert.equal(lookups, 2);
+    url = "https://www.alphaxiv.org/abs/2611.35007v2";
+    id = "2611.35007v2";
+    await Factory.translateSingleItem(item);
+    assert.equal(
+      lookups,
+      2,
+      "Numeric links must preserve the requested version without fetching a page",
+    );
+    url = "https://www.alphaxiv.org/abs/2611.jepa-latent-maps-content-geometry";
+    available = true;
+    assert.equal(await Factory.translateSingleItem(item), translated);
+    assert.equal(lookups, 3);
+    assert.deepEqual(opened, [translated.id]);
+    assert.deepEqual(calls, ["lightweight", "desktop", "desktop"]);
+    assert.equal(imported, 3);
+    assert.equal(cleaned, 3);
+  } finally {
+    LightweightTranslation.translate = originalTranslate;
+    DesktopTranslation.translate = originalDesktop;
+    LightweightTranslation.cleanup = originalCleanup;
+    DesktopTranslation.cleanup = originalDesktopCleanup;
+    Factory.savePdfAsAttachment = originalSave;
+    globalThis.IOUtils = originalIOUtils;
   }
 });
 
@@ -770,11 +1026,28 @@ test("alphaXiv slug routes a local original PDF through the desktop engine", asy
   };
   const events = [];
   let pdfBackend = "desktop";
+  let lookupMode = "missing",
+    lookups = 0;
   globalThis.addon = { data: { alive: true } };
   globalThis.ChromeUtils = {
     importESModule: () => ({ setTimeout, clearTimeout }),
   };
   globalThis.Zotero = {
+    HTTP: {
+      request: async () => {
+        lookups++;
+        if (lookupMode === "offline") throw Error("Page unavailable");
+        if (lookupMode === "cancel") {
+          globalThis.addon.data.alive = false;
+          throw Error("Shutdown");
+        }
+        return {
+          response: alphaPage(
+            '<html><head></head><body><a href="https://arxiv.org/abs/2501.12948">Cited paper</a></body></html>',
+          ),
+        };
+      },
+    },
     Prefs: {
       get: (key) => (key.endsWith(".pdf.backend") ? pdfBackend : "lightweight"),
     },
@@ -820,10 +1093,17 @@ test("alphaXiv slug routes a local original PDF through the desktop engine", asy
     assert.equal(Factory.extractArxivIdFromItem(item), null);
     assert.deepEqual(await Factory.translateSingleItem(item), { id: 2 });
     assert.deepEqual(events, ["desktop-pdf", "import", "cleanup"]);
+    assert.equal(lookups, 1);
     pdfBackend = "babeldoc";
+    lookupMode = "offline";
     events.length = 0;
     assert.deepEqual(await Factory.translateSingleItem(item), { id: 2 });
     assert.deepEqual(events, ["babeldoc-pdf", "import", "babeldoc-cleanup"]);
+    assert.equal(lookups, 2);
+    lookupMode = "cancel";
+    await assert.rejects(Factory.translateSingleItem(item), /取消/);
+    globalThis.addon.data.alive = true;
+    lookupMode = "missing";
     source = {
       ...attachment,
       attachmentFilename: "JEPA paper_hjfy_pdf_SOURCE01.pdf",
@@ -860,7 +1140,9 @@ test("lightweight runtime retries HTTP safely, writes atomic cache and resumes w
   const originalCompiler = LightweightTranslation.runCompiler;
   const compiler = path.join(root, "fixture-tectonic.exe");
   const source = String.raw`\pdfoutput=1
-\documentclass{article}\begin{document}
+\documentclass{fixture}
+\usepackage{fixture-pdf}
+\begin{document}
 First useful result $x$ and \cite{fixture2026}.
 
 Second useful result $y$.
@@ -870,6 +1152,16 @@ Second useful result $y$.
   const bibliography = String.raw`\begin{thebibliography}{1}
 \bibitem{fixture2026} Fixture author. Fixture title. 2026.
 \end{thebibliography}`;
+  const documentClass = String.raw`\NeedsTeXFormat{LaTeX2e}
+\ProvidesClass{fixture}
+\LoadClass{article}
+\pdfminorversion=7
+\setlength{\pdfpagewidth}{210mm}
+\setlength{\pdfpageheight}{297mm}`;
+  const localPackage = String.raw`\ProvidesPackage{fixture-pdf}
+\pdfcompresslevel=9
+\pdfobjcompresslevel=2`;
+  const legacyPackage = Buffer.from([0x25, 0x20, 0xff, 0x0a]);
   let calls = 0,
     serial = 0,
     status = 429,
@@ -877,7 +1169,8 @@ Second useful result $y$.
     compilerOutcome = "stop",
     bibliographyMode = "traditional",
     preflightFailure = true,
-    useLocal = false;
+    useLocal = false,
+    tolerantRuns = 0;
   const temporaryPaths = [],
     delays = [],
     updates = [];
@@ -950,6 +1243,9 @@ Second useful result $y$.
             destination,
             Buffer.concat([
               tarEntry("main.tex", source),
+              tarEntry("fixture.cls", documentClass),
+              tarEntry("fixture-pdf.sty", localPackage),
+              tarEntry("legacy.sty", legacyPackage),
               ...(bibliographyMode === "missing"
                 ? []
                 : [
@@ -1006,6 +1302,26 @@ Second useful result $y$.
     };
     LightweightTranslation.runCompiler = async (command, args) => {
       if (args.at(-1).endsWith("tex-probe.tex")) return;
+      const project = path.dirname(args.at(-1));
+      const preparedClass = await readFile(
+        path.join(project, "fixture.cls"),
+        "utf8",
+      );
+      assert.ok(preparedClass.includes("\\LoadClass{article}"));
+      assert.ok(!preparedClass.includes("\\pdfminorversion"));
+      assert.ok(preparedClass.includes("\\setlength{\\pdfpagewidth}{210mm}"));
+      assert.ok(preparedClass.includes("\\setlength{\\pdfpageheight}{297mm}"));
+      const preparedPackage = await readFile(
+        path.join(project, "fixture-pdf.sty"),
+        "utf8",
+      );
+      assert.ok(preparedPackage.includes("\\ProvidesPackage{fixture-pdf}"));
+      assert.ok(!preparedPackage.includes("\\pdfcompresslevel"));
+      assert.ok(!preparedPackage.includes("\\pdfobjcompresslevel"));
+      assert.deepEqual(
+        await readFile(path.join(project, "legacy.sty")),
+        legacyPackage,
+      );
       if (args.includes("xdv") || args.includes("-xdv")) {
         const source = await readFile(args.at(-1), "utf8");
         assert.ok(source.includes("First useful result"));
@@ -1045,11 +1361,33 @@ Second useful result $y$.
         assert.ok(main.includes("\\bibliographystyle{plain}"));
       }
       if (compilerOutcome === "unresolved") {
+        const outputDirectory = args[args.indexOf("--outdir") + 1];
         await writeFile(
-          path.join(args[args.indexOf("--outdir") + 1], "main.log"),
+          path.join(outputDirectory, "main.log"),
           "Package natbib Warning: There were undefined citations.",
         );
+        await writeFile(path.join(outputDirectory, "main.pdf"), pdfFixture());
         return;
+      }
+      if (["partial", "truncated"].includes(compilerOutcome)) {
+        const outputDirectory = args.includes("--outdir")
+          ? args[args.indexOf("--outdir") + 1]
+          : args.find((argument) => argument.startsWith("-outdir=")).slice(8);
+        if (compilerOutcome === "truncated" && args.includes("-f")) {
+          tolerantRuns++;
+          assert.ok(!args.includes("-halt-on-error"));
+        }
+        await writeFile(
+          path.join(outputDirectory, "main.log"),
+          "./main.tex:12: LaTeX Error: recoverable fixture error.",
+        );
+        await writeFile(
+          path.join(outputDirectory, "main.pdf"),
+          compilerOutcome === "truncated" && !args.includes("-f")
+            ? "%PDF-1.5\ninterrupted xdvipdfmx"
+            : pdfFixture(),
+        );
+        throw Error("Recoverable fixture compilation error");
       }
       throw Error("Stopped before PDF compilation");
     };
@@ -1057,12 +1395,8 @@ Second useful result $y$.
       LightweightTranslation.translate("2610.34593v1", (text) =>
         updates.push(text),
       );
-    await assert.rejects(run(), /全文编译预检未通过，尚未调用模型/);
-    assert.equal(
-      calls,
-      0,
-      "Missing project dependencies must fail before any paid request",
-    );
+    await assert.rejects(run(), /Stopped before PDF compilation/);
+    assert.equal(calls, 2, "Preflight failure must still cache useful text");
     preflightFailure = false;
     await assert.rejects(run(), /Stopped before PDF compilation/);
     assert.equal(calls, 2);
@@ -1071,10 +1405,34 @@ Second useful result $y$.
     assert.equal(new Set(temporaryPaths).size, 2);
     const cache = path.join(root, "hjfy-lightweight", "translations");
     assert.ok((await readdir(cache)).every((name) => name.endsWith(".txt")));
+    preflightFailure = true;
+    compilerOutcome = "partial";
+    const partial = await run();
+    assert.ok(partial.endsWith("main.pdf"));
+    assert.equal(calls, 2, "A recovered PDF must reuse cached translations");
+    assert.equal(LightweightTranslation.hasWarnings(partial), true);
+    const partialJob = path.dirname(path.dirname(partial));
+    assert.match(
+      await readFile(path.join(partialJob, "compile-warnings.json"), "utf8"),
+      /Recoverable fixture compilation error/,
+    );
+    await LightweightTranslation.cleanup(partial);
+    assert.equal(
+      await access(partialJob).then(
+        () => true,
+        () => false,
+      ),
+      true,
+      "Warning diagnostics must survive successful attachment cleanup",
+    );
+    preflightFailure = false;
+    compilerOutcome = "stop";
     await assert.rejects(run(), /Stopped before PDF compilation/);
     assert.equal(calls, 2, "A new task must reuse the atomic cache");
     compilerOutcome = "unresolved";
-    await assert.rejects(run(), /未解析的文献引用或交叉引用/);
+    const unresolved = await run();
+    assert.equal(LightweightTranslation.hasWarnings(unresolved), true);
+    await LightweightTranslation.cleanup(unresolved);
     assert.equal(
       calls,
       2,
@@ -1110,6 +1468,12 @@ Second useful result $y$.
       "xelatex",
     ]);
     assert.equal(calls, 3, "Changing compiler must reuse valid translations");
+    compilerOutcome = "truncated";
+    const recovered = await run();
+    assert.equal(tolerantRuns, 1, "Header-only PDF must not skip recovery");
+    assert.equal(await readFile(recovered, "utf8"), pdfFixture());
+    assert.equal(calls, 3);
+    await LightweightTranslation.cleanup(recovered);
   } finally {
     LightweightTranslation.runCompiler = originalCompiler;
     for (const [key, value] of Object.entries(globals)) globalThis[key] = value;
@@ -1319,7 +1683,9 @@ test("opening an existing translation bypasses a busy queue and never creates or
     id: 75,
     attachmentFilename: "Paper_hjfy_arxiv_2610.34593v1.pdf",
     fileExists: async () => true,
+    getFilePathAsync: async () => "translated.pdf",
   };
+  globalThis.IOUtils = { read: async () => Buffer.from(pdfFixture()) };
   const parent = {
     isRegularItem: () => true,
     getDisplayTitle: () => "Paper",

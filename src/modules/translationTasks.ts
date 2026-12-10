@@ -69,7 +69,7 @@ function renderTaskList() {
   const rows = translationTaskSnapshot();
   const summary = doc.getElementById("hjfy-task-summary");
   if (summary)
-    summary.textContent = `同时处理最多 2 篇；运行 ${rows.filter((t) => t.status === "运行中").length}，排队 ${rows.filter((t) => t.status === "排队中").length}。成功任务自动删除日志，失败日志保留在文献下。`;
+    summary.textContent = `同时处理最多 2 篇；运行 ${rows.filter((t) => t.status === "运行中").length}，排队 ${rows.filter((t) => t.status === "排队中").length}。无警告的成功任务自动删除日志；失败或容错完成的日志保留在文献下。`;
   if (!rows.length) {
     container.textContent = "暂无任务。选中文献并执行翻译即可加入队列。";
     return;

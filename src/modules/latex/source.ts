@@ -22,10 +22,11 @@ const BLOCK_TEXT_COMMANDS = new Set(
   ),
 );
 const INLINE_TEXT_COMMANDS = new Set(
-  "footnote thanks textbf textit emph textrm textsf textnormal textup textsl textsc underline".split(
+  "footnote thanks textbf textit emph textrm textsf textnormal textup textsl textsc underline textcolor".split(
     " ",
   ),
 );
+const CAPTION_COMMANDS = new Set(["caption", "captionof", "subcaption"]);
 const OPAQUE_ENVIRONMENTS = new Set(
   "equation equation* align align* aligned gather gather* multline multline* displaymath math eqnarray eqnarray* verbatim verbatim* Verbatim lstlisting minted tikzpicture picture tabular tabular* tabularx array thebibliography filecontents filecontents* comment".split(
     " ",
@@ -80,6 +81,35 @@ export function maskLatexExamples(source: string): string {
   );
 }
 
+/** Recognize one-argument macros that only wrap text in braces/font/color. */
+export function discoverTextMacros(sources: Iterable<string>): Set<string> {
+  const macros = new Set<string>();
+  for (const source of sources) {
+    const clean = maskLatexExamples(source);
+    for (const match of clean.matchAll(
+      /\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand)\*?\s*(?:\{\s*\\([a-zA-Z@]+)\s*\}|\\([a-zA-Z@]+))\s*\[\s*1\s*\]\s*(?=\{)/g,
+    )) {
+      const opening = match.index + match[0].length;
+      const definition = clean.slice(opening + 1, groupEnd(clean, opening) - 1);
+      // No default arguments, extra text, executable commands, or repeated
+      // parameters: code/path macros must stay opaque even if named "change".
+      if ((definition.match(/#1/g) || []).length !== 1) continue;
+      const rest = definition
+        .replace(
+          /\\(?:textcolor|color)\s*(?:\[[^[\]{}]*\]\s*)?\{[^{}\\#]*\}/g,
+          "",
+        )
+        .replace(
+          /\\(?:textbf|textit|emph|textrm|textsf|textnormal|textup|textsl|textsc|underline)\b/g,
+          "",
+        )
+        .replace(/#1|[{}\s]/g, "");
+      if (!rest) macros.add(match[1] || match[2]);
+    }
+  }
+  return macros;
+}
+
 export function findMainFile(
   files: Map<string, string>,
   configured = "",
@@ -132,6 +162,7 @@ export function resolveTexInput(
 export function planLatex(
   source: string,
   fragment = false,
+  textMacros: ReadonlySet<string> = discoverTextMacros([source]),
 ): { units: LatexUnit[]; inputs: { path: string; body: boolean }[] } {
   const units: LatexUnit[] = [];
   const inputs: { path: string; body: boolean }[] = [];
@@ -152,7 +183,13 @@ export function planLatex(
     prose = "";
     protectedParts = [];
   };
-  const scan = (from: number, to: number, active: boolean, inline = false) => {
+  const scan = (
+    from: number,
+    to: number,
+    active: boolean,
+    inline = false,
+    captionsOnly = false,
+  ) => {
     let inPreambleAbstract = false;
     for (let i = from; i < to; ) {
       const char = source[i];
@@ -221,17 +258,21 @@ export function planLatex(
           const groups: { start: number; end: number; open: string }[] = [];
           const textCommand =
             BLOCK_TEXT_COMMANDS.has(command.name) ||
-            INLINE_TEXT_COMMANDS.has(command.name);
+            INLINE_TEXT_COMMANDS.has(command.name) ||
+            textMacros.has(command.name);
           // fancyreport stores the teaser caption in [] and the artwork in {}.
           const teaser = command.name === "teaser";
-          const argumentLimit =
-            command.name === "captionof"
-              ? 2
-              : textCommand ||
-                  teaser ||
-                  ["input", "include", "end"].includes(command.name)
-                ? 1
-                : Infinity;
+          const argumentLimit = [
+            "captionof",
+            "textcolor",
+            "IEEEPARstart",
+          ].includes(command.name)
+            ? 2
+            : textCommand ||
+                teaser ||
+                ["input", "include", "end", "color"].includes(command.name)
+              ? 1
+              : Infinity;
           let bracedArguments = 0;
           for (;;) {
             if (command.name === "par") break;
@@ -248,17 +289,94 @@ export function planLatex(
             end = group.end;
             if (
               (group.open === "{" && ++bracedArguments === argumentLimit) ||
-              command.name === "item"
+              command.name === "item" ||
+              command.name === "twocolumn"
             )
               break;
           }
           const argument = groups.filter((group) => group.open === "{")[
-            command.name === "captionof" ? 1 : 0
+            ["captionof", "textcolor"].includes(command.name) ? 1 : 0
           ];
           const value = argument
             ? source.slice(argument.start + 1, argument.end - 1)
             : "";
-          if (command.name === "begin" && OPAQUE_ENVIRONMENTS.has(value)) {
+          // Title layouts put executable content in an optional argument.
+          const titleLayout =
+            command.name === "twocolumn" && groups[0]?.open === "[";
+          // Only captions are prose inside otherwise opaque zero-argument macros.
+          const definition = groups.at(-1);
+          const captionMacro =
+            [
+              "newcommand",
+              "renewcommand",
+              "providecommand",
+              "DeclareRobustCommand",
+            ].includes(command.name) &&
+            /^\s*\\[a-zA-Z@]+\s*$/.test(value) &&
+            (groups.length === 2 ||
+              (groups.length === 3 &&
+                groups[1].open === "[" &&
+                /^\s*0\s*$/.test(
+                  source.slice(groups[1].start + 1, groups[1].end - 1),
+                ))) &&
+            definition?.open === "{" &&
+            /(?<!\\)\\(?:caption(?:of)?|subcaption)\b/.test(
+              maskLatexExamples(
+                source.slice(definition.start + 1, definition.end - 1),
+              ),
+            );
+          if (command.name === "IEEEPARstart" && active) {
+            // IEEE drop caps split a word across two arguments (R + ecent).
+            // Present both parts in their paragraph while keeping the syntax.
+            let cursor = i;
+            for (const group of groups.filter((group) => group.open === "{")) {
+              protect(source.slice(cursor, group.start + 1));
+              scan(group.start + 1, group.end - 1, true, true);
+              cursor = group.end - 1;
+            }
+            protect(source.slice(cursor, end));
+            i = end;
+            continue;
+          } else if ((titleLayout || captionMacro) && !inline) {
+            const content = titleLayout ? groups[0] : definition!;
+            flush(i);
+            start = content.start + 1;
+            scan(
+              start,
+              content.end - 1,
+              titleLayout && active,
+              false,
+              captionMacro || captionsOnly,
+            );
+            flush(content.end - 1);
+            start = end;
+            i = end;
+            continue;
+          } else if (command.name === "g@addto@macro" && !inline && active) {
+            // The next control sequence names the target; its group is content.
+            const targetStart = /^\s*/.exec(source.slice(end))![0].length + end;
+            const target = commandAt(source, targetStart);
+            const opening =
+              target &&
+              /^\s*/.exec(source.slice(target.end))![0].length + target.end;
+            if (
+              target?.name === "@maketitle" &&
+              opening &&
+              source[opening] === "{"
+            ) {
+              end = groupEnd(source, opening);
+              flush(i);
+              start = opening + 1;
+              scan(start, end - 1, true);
+              flush(end - 1);
+              start = end;
+              i = end;
+              continue;
+            }
+          } else if (
+            command.name === "begin" &&
+            OPAQUE_ENVIRONMENTS.has(value)
+          ) {
             const marker = `\\end{${value}}`;
             const close = source.indexOf(marker, end);
             if (close < 0) throw new Error(`LaTeX 环境未闭合：${value}`);
@@ -284,6 +402,7 @@ export function planLatex(
             continue;
           } else if (
             !inline &&
+            !captionsOnly &&
             value === "abstract" &&
             ((!active && command.name === "begin") ||
               (inPreambleAbstract && command.name === "end"))
@@ -296,7 +415,8 @@ export function planLatex(
             continue;
           } else if (
             (command.name === "input" || command.name === "include") &&
-            argument
+            argument &&
+            !captionsOnly
           ) {
             const path = value.trim();
             // This pdfTeX glyph map is removed from the XeTeX compile copy.
@@ -311,7 +431,10 @@ export function planLatex(
               i = end;
               continue;
             }
-          } else if (command.name === "input" || command.name === "include") {
+          } else if (
+            (command.name === "input" || command.name === "include") &&
+            !captionsOnly
+          ) {
             throw new Error("轻量后端要求 input/include 使用花括号参数。");
           } else if (teaser && groups[0]?.open === "[" && argument && !inline) {
             const caption = groups[0];
@@ -325,9 +448,16 @@ export function planLatex(
           } else if (
             textCommand &&
             argument &&
-            (active || FRONT_MATTER_COMMANDS.has(command.name))
+            (active ||
+              (captionsOnly
+                ? CAPTION_COMMANDS.has(command.name)
+                : FRONT_MATTER_COMMANDS.has(command.name)))
           ) {
-            if (INLINE_TEXT_COMMANDS.has(command.name) || inline) {
+            if (
+              INLINE_TEXT_COMMANDS.has(command.name) ||
+              textMacros.has(command.name) ||
+              inline
+            ) {
               // Keep inline prose in its paragraph while protecting the command,
               // options and braces independently of the translatable argument.
               protect(source.slice(i, argument.start + 1));
@@ -379,8 +509,12 @@ export function normalizeLatexMarkers(text: string): string {
     .replace(/`(\[\[HJFY_\d+\]\])`/g, "$1");
 }
 
-/** Terminate a control word only at a known splice boundary (not in user TeX). */
+/** Preserve TeX token boundaries only where restored parts are joined. */
 function joinLatex(left: string, right: string): string {
+  // A protected backslash at a source line ending means control space.
+  // The model can drop that newline; keep the next character out of the command.
+  if (/(?:^|[^\\])(?:\\\\)*\\$/.test(left) && /^\S/.test(right))
+    return left + " " + right;
   return /(?:^|[^\\])(?:\\\\)*\\[a-zA-Z@]+$/.test(left) &&
     /^[\p{L}\p{M}]/u.test(right)
     ? left + " " + right
